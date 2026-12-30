@@ -34,11 +34,11 @@ function cookieOptions(req) {
 }
 
 function actor(req) {
-  return (
+  const raw =
     (req.admin && (req.admin.name || req.admin.email)) ||
     req.adminIp ||
-    'panel'
-  );
+    'panel';
+  return String(raw).trim().slice(0, 120) || 'panel';
 }
 
 function fail(res, status, message, code) {
@@ -54,6 +54,8 @@ function wrap(handler) {
         message: error.message,
         stack: error.stack,
         path: req.path,
+        sqlState: error.odbcErrors?.[0]?.state,
+        sqlCode: error.odbcErrors?.[0]?.code,
       });
       if (!res.headersSent) {
         fail(res, 500, 'No se pudo completar la operación en la base de datos.');
@@ -62,15 +64,32 @@ function wrap(handler) {
   };
 }
 
-async function requireSession(req, res, next) {
+function requireSession(req, res, next) {
   const token = req.cookies ? req.cookies[COOKIE_NAME] : null;
-  const session = await adminService.getSession(token);
-  if (!session) {
-    return fail(res, 401, 'Sesión caducada o no iniciada.', 'SESSION_REQUIRED');
-  }
-  req.admin = session;
-  req.adminToken = token;
-  return next();
+  return adminService
+    .getSession(token)
+    .then((session) => {
+      if (!session) {
+        return fail(res, 401, 'Sesión caducada o no iniciada.', 'SESSION_REQUIRED');
+      }
+      req.admin = session;
+      req.adminToken = token;
+      return next();
+    })
+    .catch((error) => {
+      logger.error('Error comprobando sesión de administración', {
+        message: error.message,
+        path: req.path,
+        sqlState: error.odbcErrors?.[0]?.state,
+        sqlCode: error.odbcErrors?.[0]?.code,
+      });
+      return fail(
+        res,
+        503,
+        'La base de datos no responde en este momento. Reinténtalo en unos segundos.',
+        'DB_UNAVAILABLE',
+      );
+    });
 }
 
 function requireAdmin(req, res, next) {
@@ -310,6 +329,14 @@ const inviteMember = wrap(async (req, res) => {
   if (result.error === 'weak') {
     return fail(res, 400, 'La contraseña temporal debe tener al menos 10 caracteres.');
   }
+  if (result.error === 'email') {
+    return fail(
+      res,
+      502,
+      'No se pudo enviar el correo de invitación. Inténtalo de nuevo.',
+      'EMAIL_FAILED',
+    );
+  }
   if (result.error) return fail(res, 400, 'Introduce un email válido.');
   contentEvents.publishAdmin('team', 'created');
   return res.status(201).json({ success: true });
@@ -334,13 +361,16 @@ const revokeMember = wrap(async (req, res) => {
 });
 
 const resendInvite = wrap(async (req, res) => {
-  const { email } = req.body || {};
-  await adminService.logActivity({
-    kind: 'invite',
-    entity: 'Equipo',
-    detail: `Invitación reenviada a ${String(email || '').slice(0, 160)}`,
-    actor: actor(req),
-  });
+  const result = await adminService.resendInvite(req.params.id, actor(req));
+  if (!result) return fail(res, 404, 'Ese usuario ya no existe.', 'NOT_FOUND');
+  if (result.error === 'email') {
+    return fail(
+      res,
+      502,
+      'No se pudo enviar el correo de invitación. Inténtalo de nuevo.',
+      'EMAIL_FAILED',
+    );
+  }
   contentEvents.publishAdmin('team', 'updated');
   return res.json({ success: true });
 });
