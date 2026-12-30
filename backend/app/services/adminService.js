@@ -14,7 +14,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const bcrypt = require('bcryptjs');
-const { query } = require('../config/odbcConfig');
+const { query: rawQuery } = require('../config/odbcConfig');
 const logger = require('../utils/logger');
 const emailService = require('./emailService');
 
@@ -36,6 +36,8 @@ const APPLICATION_TRANSITIONS = {
   rejected: [],
   hired: [],
 };
+// Estados que bloquean nuevas candidaturas mientras el registro siga activo.
+const ACTIVE_APPLICATION_STATUSES = ['new', 'review', 'interview', 'hired'];
 const applicationLocks = new Map();
 
 const DEFAULT_SETTINGS = {
@@ -51,15 +53,88 @@ function table(name) {
   return `${SCHEMA}.${name}`;
 }
 
+// Columnas que el panel necesita además del esquema base. Si un despliegue
+// llega sin la migración, la primera consulta la aplica sola (aditiva).
+const AUTO_COLUMNS = [
+  { table: 'ADMIN_JOB_OFFERS', column: 'DETAILS', ddl: 'DETAILS VARCHAR(3000)' },
+  { table: 'ADMIN_JOB_OFFERS', column: 'PRIORITY', ddl: 'PRIORITY SMALLINT NOT NULL DEFAULT 0' },
+  { table: 'ADMIN_JOB_OFFERS', column: 'VALID_UNTIL', ddl: 'VALID_UNTIL TIMESTAMP' },
+  { table: 'ADMIN_MAGAZINES', column: 'PDF_DATA', ddl: 'PDF_DATA BLOB(50M)' },
+  { table: 'ADMIN_MAGAZINES', column: 'PRIORITY', ddl: 'PRIORITY SMALLINT NOT NULL DEFAULT 0' },
+  { table: 'ADMIN_MAGAZINES', column: 'VALID_UNTIL', ddl: 'VALID_UNTIL TIMESTAMP' },
+  { table: 'ADMIN_APPLICATIONS', column: 'STATUS_CHANGED_AT', ddl: 'STATUS_CHANGED_AT TIMESTAMP' },
+];
+let adminSchemaReady = false;
+let adminSchemaPromise = null;
+let adminSchemaRetryAt = 0;
+
+async function runSchemaCheck() {
+  const rows = await rawQuery(
+    `SELECT TABLE_NAME, COLUMN_NAME FROM QSYS2.SYSCOLUMNS
+      WHERE TABLE_SCHEMA = '${SCHEMA}'
+        AND TABLE_NAME IN ('ADMIN_JOB_OFFERS', 'ADMIN_MAGAZINES', 'ADMIN_APPLICATIONS')`,
+  );
+  const have = new Set(
+    rows.map(
+      (row) => `${String(row.TABLE_NAME).trim()}.${String(row.COLUMN_NAME).trim()}`,
+    ),
+  );
+  for (const item of AUTO_COLUMNS) {
+    if (have.has(`${item.table}.${item.column}`)) continue;
+    await rawQuery(`ALTER TABLE ${table(item.table)} ADD COLUMN ${item.ddl}`);
+    logger.warn('Migración automática del panel aplicada', {
+      table: item.table,
+      column: item.column,
+    });
+  }
+  adminSchemaReady = true;
+}
+
+async function ensureAdminSchema() {
+  if (adminSchemaReady || Date.now() < adminSchemaRetryAt) return;
+  if (adminSchemaPromise) return adminSchemaPromise;
+  adminSchemaPromise = runSchemaCheck()
+    .catch((error) => {
+      // Si la base no responde, no bloquear la operación: se reintenta en 5 min.
+      adminSchemaRetryAt = Date.now() + 5 * 60 * 1000;
+      logger.warn('No se pudo verificar el esquema del panel', {
+        message: error.message,
+      });
+    })
+    .finally(() => {
+      adminSchemaPromise = null;
+    });
+  return adminSchemaPromise;
+}
+
+async function adminQuery(sql, params = []) {
+  await ensureAdminSchema();
+  return rawQuery(sql, params);
+}
+
 function iso(value) {
   if (!value) return null;
   if (value instanceof Date) return value.toISOString();
   return String(value).replace(' ', 'T');
 }
 
-function listToText(items) {
-  const list = Array.isArray(items) ? items.filter((item) => typeof item === 'string') : [];
-  return JSON.stringify(list.map((item) => item.slice(0, 400)));
+// JSON válido y dentro del tamaño de la columna: si se recorta a lo bruto se
+// parte la cadena y textToList() descarta todos los elementos.
+function listToText(items, maxBytes = 8000) {
+  const source = Array.isArray(items)
+    ? items.filter((item) => typeof item === 'string')
+    : [];
+  const kept = [];
+  let serialized = '[]';
+  for (const item of source) {
+    const clean = item.slice(0, 400);
+    const candidate = [...kept, clean];
+    const json = JSON.stringify(candidate);
+    if (json.length > maxBytes) break;
+    kept.push(clean);
+    serialized = json;
+  }
+  return serialized;
 }
 
 function textToList(value) {
@@ -161,7 +236,7 @@ const EXPIRED_COLUMN = `CASE WHEN VALID_UNTIL IS NOT NULL AND VALID_UNTIL < CURR
  * responder "borrado" cuando el UPDATE no tocó ninguna fila.
  */
 async function confirmSoftDeleted(tableName, id) {
-  const rows = await query(
+  const rows = await adminQuery(
     `SELECT ACTIVE FROM ${table(tableName)} WHERE ID = ?`,
     [id],
   );
@@ -195,7 +270,16 @@ function serializeDetails(value) {
       value: str(item && item.value, 400),
     }))
     .filter((item) => item.label || item.value);
-  return (clean.length ? JSON.stringify(clean) : '').slice(0, 3000);
+  const kept = [];
+  let serialized = '';
+  for (const item of clean) {
+    const candidate = [...kept, item];
+    const json = JSON.stringify(candidate);
+    if (json.length > 3000) break;
+    kept.push(item);
+    serialized = json;
+  }
+  return serialized;
 }
 
 function mapJob(row) {
@@ -233,12 +317,12 @@ const JOB_COLUMNS = `ID, SLUG, TITLE, DEPARTMENT, LOCATION, JOB_TYPE, SCHEDULE, 
 async function listJobs({ includeDeleted = false } = {}) {
   const sql = `SELECT ${JOB_COLUMNS} FROM ${table('ADMIN_JOB_OFFERS')}
     WHERE ${includeDeleted ? '1 = 1' : 'ACTIVE = 1'} ORDER BY UPDATED_AT DESC`;
-  const rows = await query(sql);
+  const rows = await adminQuery(sql);
   return rows.map(mapJob);
 }
 
 async function getJob(id) {
-  const rows = await query(
+  const rows = await adminQuery(
     `SELECT ${JOB_COLUMNS} FROM ${table('ADMIN_JOB_OFFERS')} WHERE ID = ? AND ACTIVE = 1`,
     [id],
   );
@@ -246,7 +330,7 @@ async function getJob(id) {
 }
 
 async function jobSlugTaken(slug, exceptId) {
-  const rows = await query(
+  const rows = await adminQuery(
     `SELECT ID FROM ${table('ADMIN_JOB_OFFERS')} WHERE SLUG = ? AND ACTIVE = 1`,
     [slug],
   );
@@ -268,7 +352,7 @@ async function createJob(payload, actor) {
   const now = new Date().toISOString();
   const id = str(payload.id, 64) || newId('job');
   const slug = await uniqueJobSlug(payload.slug || payload.title, id);
-  await query(
+  await adminQuery(
     `INSERT INTO ${table('ADMIN_JOB_OFFERS')}
       (ID, SLUG, TITLE, DEPARTMENT, LOCATION, JOB_TYPE, SCHEDULE, DESCRIPTION,
        RESPONSIBILITIES, REQUIREMENTS, OFFERS, DETAILS, ICON, ACCENT, STATUS,
@@ -309,7 +393,7 @@ async function updateJob(id, payload, actor) {
   const current = await getJob(id);
   if (!current) return null;
   const slug = await uniqueJobSlug(payload.slug || payload.title || current.title, id);
-  await query(
+  await adminQuery(
     `UPDATE ${table('ADMIN_JOB_OFFERS')} SET
       SLUG = ?, TITLE = ?, DEPARTMENT = ?, LOCATION = ?, JOB_TYPE = ?, SCHEDULE = ?,
       DESCRIPTION = ?, RESPONSIBILITIES = ?, REQUIREMENTS = ?, OFFERS = ?, DETAILS = ?,
@@ -350,7 +434,7 @@ async function setJobStatus(id, status, actor) {
   const current = await getJob(id);
   if (!current) return null;
   const next = status === 'published' ? 'published' : 'draft';
-  await query(
+  await adminQuery(
     `UPDATE ${table('ADMIN_JOB_OFFERS')}
        SET STATUS = ?, UPDATED_AT = CURRENT TIMESTAMP, UPDATED_BY = ?
      WHERE ID = ? AND ACTIVE = 1`,
@@ -371,7 +455,7 @@ async function setJobStatus(id, status, actor) {
 async function deleteJob(id, actor) {
   const current = await getJob(id);
   if (!current) return false;
-  await query(
+  await adminQuery(
     `UPDATE ${table('ADMIN_JOB_OFFERS')}
        SET ACTIVE = 0, DELETED_AT = CURRENT TIMESTAMP, UPDATED_AT = CURRENT TIMESTAMP, UPDATED_BY = ?
      WHERE ID = ? AND ACTIVE = 1`,
@@ -443,7 +527,7 @@ function readUploadedPdf(pdfUrl) {
 }
 
 async function listMagazines() {
-  const rows = await query(
+  const rows = await adminQuery(
     `SELECT ${MAGAZINE_COLUMNS} FROM ${table('ADMIN_MAGAZINES')}
       WHERE ACTIVE = 1 ORDER BY PUB_DATE DESC, UPDATED_AT DESC`,
   );
@@ -451,7 +535,7 @@ async function listMagazines() {
 }
 
 async function getMagazine(id) {
-  const rows = await query(
+  const rows = await adminQuery(
     `SELECT ${MAGAZINE_COLUMNS} FROM ${table('ADMIN_MAGAZINES')} WHERE ID = ? AND ACTIVE = 1`,
     [id],
   );
@@ -461,7 +545,7 @@ async function getMagazine(id) {
 async function createMagazine(payload, actor) {
   const id = str(payload.id, 64) || newId('mag');
   const pdfData = readUploadedPdf(payload.pdfUrl);
-  await query(
+  await adminQuery(
     `INSERT INTO ${table('ADMIN_MAGAZINES')}
       (ID, TITLE, EDITION, PUB_DATE, DESCRIPTION, PDF_URL, PDF_NAME, COVER_URL,
        STATUS, PRIORITY, VALID_UNTIL, PDF_DATA, ACTIVE, CREATED_BY, UPDATED_BY)
@@ -497,7 +581,7 @@ async function updateMagazine(id, payload, actor) {
   if (!current) return null;
   const pdfData = readUploadedPdf(payload.pdfUrl);
   if (pdfData) {
-    await query(
+    await adminQuery(
       `UPDATE ${table('ADMIN_MAGAZINES')} SET
         TITLE = ?, EDITION = ?, PUB_DATE = ?, DESCRIPTION = ?, PDF_URL = ?, PDF_NAME = ?,
         COVER_URL = ?, STATUS = ?, PRIORITY = ?, VALID_UNTIL = ?, PDF_DATA = ?,
@@ -520,7 +604,7 @@ async function updateMagazine(id, payload, actor) {
       ],
     );
   } else {
-    await query(
+    await adminQuery(
       `UPDATE ${table('ADMIN_MAGAZINES')} SET
         TITLE = ?, EDITION = ?, PUB_DATE = ?, DESCRIPTION = ?, PDF_URL = ?, PDF_NAME = ?,
         COVER_URL = ?, STATUS = ?, PRIORITY = ?, VALID_UNTIL = ?,
@@ -555,7 +639,7 @@ async function setMagazineStatus(id, status, actor) {
   const current = await getMagazine(id);
   if (!current) return null;
   const next = status === 'published' ? 'published' : 'draft';
-  await query(
+  await adminQuery(
     `UPDATE ${table('ADMIN_MAGAZINES')}
        SET STATUS = ?, UPDATED_AT = CURRENT TIMESTAMP, UPDATED_BY = ?
      WHERE ID = ? AND ACTIVE = 1`,
@@ -573,7 +657,7 @@ async function setMagazineStatus(id, status, actor) {
 async function deleteMagazine(id, actor) {
   const current = await getMagazine(id);
   if (!current) return false;
-  await query(
+  await adminQuery(
     `UPDATE ${table('ADMIN_MAGAZINES')}
        SET ACTIVE = 0, DELETED_AT = CURRENT TIMESTAMP, UPDATED_AT = CURRENT TIMESTAMP, UPDATED_BY = ?
      WHERE ID = ? AND ACTIVE = 1`,
@@ -612,7 +696,7 @@ function mapApplication(row) {
 }
 
 async function listApplications() {
-  const rows = await query(
+  const rows = await adminQuery(
     `SELECT ID, JOB_ID, JOB_TITLE, NAME, EMAIL, PHONE, SECTOR, MESSAGE, CV_NAME, CV_URL,
             STATUS, NOTES, CREATED_AT, UPDATED_AT
        FROM ${table('ADMIN_APPLICATIONS')}
@@ -623,7 +707,7 @@ async function listApplications() {
 
 async function updateApplication(id, payload, actor) {
   const allowed = ['new', 'review', 'interview', 'rejected', 'hired'];
-  const rows = await query(
+  const rows = await adminQuery(
     `SELECT ID, JOB_ID, JOB_TITLE, NAME, EMAIL, PHONE, SECTOR, MESSAGE,
             CV_NAME, CV_URL, STATUS, NOTES, CREATED_AT, UPDATED_AT, STATUS_CHANGED_AT
        FROM ${table('ADMIN_APPLICATIONS')}
@@ -648,7 +732,7 @@ async function updateApplication(id, payload, actor) {
     }
   }
 
-  await query(
+  await adminQuery(
     `UPDATE ${table('ADMIN_APPLICATIONS')}
        SET STATUS = ?, NOTES = ?, UPDATED_AT = CURRENT TIMESTAMP,
            STATUS_CHANGED_AT = CASE WHEN STATUS <> ? THEN CURRENT TIMESTAMP ELSE STATUS_CHANGED_AT END
@@ -673,12 +757,12 @@ async function updateApplication(id, payload, actor) {
 }
 
 async function deleteApplication(id, actor) {
-  const rows = await query(
+  const rows = await adminQuery(
     `SELECT NAME, CV_URL FROM ${table('ADMIN_APPLICATIONS')} WHERE ID = ? AND ACTIVE = 1`,
     [id],
   );
   if (!rows.length) return false;
-  await query(
+  await adminQuery(
     `UPDATE ${table('ADMIN_APPLICATIONS')}
        SET ACTIVE = 0, DELETED_AT = CURRENT TIMESTAMP, UPDATED_AT = CURRENT TIMESTAMP
      WHERE ID = ? AND ACTIVE = 1`,
@@ -724,7 +808,7 @@ async function applicationEligibility(email) {
       message: 'Necesitamos tu email para comprobar si ya tienes una candidatura.',
     };
   }
-  const rows = await query(
+  const rows = await adminQuery(
     `SELECT ID, JOB_ID, JOB_TITLE, STATUS, CREATED_AT, UPDATED_AT, STATUS_CHANGED_AT
        FROM ${table('ADMIN_APPLICATIONS')}
       WHERE ACTIVE = 1 AND LOWER(EMAIL) = ?
@@ -813,7 +897,7 @@ async function createApplication(payload, meta = {}) {
       ? candidateUrl
       : '';
     const id = newId('app');
-    await query(
+    await adminQuery(
       `INSERT INTO ${table('ADMIN_APPLICATIONS')}
         (ID, JOB_ID, JOB_TITLE, NAME, EMAIL, PHONE, SECTOR, MESSAGE, CV_NAME, CV_URL, STATUS, NOTES, ACTIVE)
        VALUES (?,?,?,?,?,?,?,?,?,?,'new','',1)`,
@@ -876,7 +960,7 @@ function mapUser(row) {
 }
 
 async function listUsers() {
-  const rows = await query(
+  const rows = await adminQuery(
     `SELECT ID, NAME, EMAIL, ROLE, STATUS, LAST_ACCESS, CREATED_AT
        FROM ${table('ADMIN_USERS')} WHERE ACTIVE = 1 ORDER BY CREATED_AT ASC`,
   );
@@ -884,7 +968,7 @@ async function listUsers() {
 }
 
 async function findUserByEmail(email) {
-  const rows = await query(
+  const rows = await adminQuery(
     `SELECT ID, NAME, EMAIL, ROLE, STATUS, PASSWORD_HASH, LAST_ACCESS, CREATED_AT
        FROM ${table('ADMIN_USERS')}
       WHERE LOWER(EMAIL) = ? AND ACTIVE = 1`,
@@ -907,39 +991,129 @@ async function inviteUser(payload, actor) {
       .replace(/\b\w/g, (character) => character.toUpperCase());
   const temporary = str(payload.password, 120);
   if (temporary && temporary.length < 10) return { error: 'weak' };
-  const hash = await bcrypt.hash(
-    temporary || crypto.randomUUID(),
-    BCRYPT_ROUNDS,
-  );
-  const status = temporary ? 'active' : 'invited';
-  await query(
+  const id = newId('team');
+  const role = payload.role === 'admin' ? 'admin' : 'editor';
+
+  if (temporary) {
+    const hash = await bcrypt.hash(temporary, BCRYPT_ROUNDS);
+    await adminQuery(
+      `INSERT INTO ${table('ADMIN_USERS')}
+        (ID, EMAIL, NAME, ROLE, PASSWORD_HASH, STATUS, ACTIVE)
+       VALUES (?,?,?,?,?,'active',1)`,
+      [id, email, name, role, hash],
+    );
+    await logActivity({
+      kind: 'create',
+      entity: 'Equipo',
+      detail: `Acceso creado para ${email}`,
+      actor,
+    });
+    return { ok: true, emailSent: false };
+  }
+
+  // Invitación: contraseña temporal nueva enviada por correo. Hasta que el
+  // correo sale queda como pendiente para que el panel permita reenviarla.
+  const generated = crypto.randomBytes(9).toString('base64url');
+  const hash = await bcrypt.hash(generated, BCRYPT_ROUNDS);
+  await adminQuery(
     `INSERT INTO ${table('ADMIN_USERS')}
       (ID, EMAIL, NAME, ROLE, PASSWORD_HASH, STATUS, ACTIVE)
-     VALUES (?,?,?,?,?,?,1)`,
-    [newId('team'), email, name, payload.role === 'admin' ? 'admin' : 'editor', hash, status],
+     VALUES (?,?,?,?,?,'invited',1)`,
+    [id, email, name, role, hash],
+  );
+  const sent = await emailService.sendTeamInviteEmail({
+    to: email,
+    name,
+    role,
+    temporaryPassword: generated,
+  });
+  const emailSent = Boolean(sent && sent.success);
+  if (!emailSent) {
+    // Si no sale el correo, no dejar una cuenta pendiente con contraseña
+    // desconocida: se da de baja y el admin puede reintentar la invitación.
+    await adminQuery(
+      `UPDATE ${table('ADMIN_USERS')}
+          SET ACTIVE = 0, DELETED_AT = CURRENT TIMESTAMP, UPDATED_AT = CURRENT TIMESTAMP
+        WHERE ID = ? AND ACTIVE = 1`,
+      [id],
+    );
+    await logActivity({
+      kind: 'invite',
+      entity: 'Equipo',
+      detail: `Invitación fallida para ${email}`,
+      actor,
+    });
+    return { error: 'email' };
+  }
+  await adminQuery(
+    `UPDATE ${table('ADMIN_USERS')} SET STATUS = 'active', UPDATED_AT = CURRENT TIMESTAMP
+      WHERE ID = ? AND ACTIVE = 1`,
+    [id],
   );
   await logActivity({
-    kind: temporary ? 'create' : 'invite',
+    kind: 'invite',
     entity: 'Equipo',
-    detail: temporary
-      ? `Acceso creado para ${email}`
+    detail: `Invitación enviada a ${email}`,
+    actor,
+  });
+  return { ok: true, emailSent: true };
+}
+
+async function resendInvite(id, actor) {
+  const key = str(id, 64);
+  if (!key) return null;
+  const rows = await adminQuery(
+    `SELECT ID, EMAIL, NAME, ROLE FROM ${table('ADMIN_USERS')}
+      WHERE ID = ? AND ACTIVE = 1`,
+    [key],
+  );
+  if (!rows.length) return null;
+  const email = String(rows[0].EMAIL).trim();
+  const name = String(rows[0].NAME || '').trim();
+  const role = String(rows[0].ROLE || '').trim();
+  const generated = crypto.randomBytes(9).toString('base64url');
+  const hash = await bcrypt.hash(generated, BCRYPT_ROUNDS);
+  await adminQuery(
+    `UPDATE ${table('ADMIN_USERS')}
+        SET PASSWORD_HASH = ?, STATUS = 'invited', UPDATED_AT = CURRENT TIMESTAMP
+      WHERE ID = ? AND ACTIVE = 1`,
+    [hash, key],
+  );
+  const sent = await emailService.sendTeamInviteEmail({
+    to: email,
+    name,
+    role,
+    temporaryPassword: generated,
+  });
+  const emailSent = Boolean(sent && sent.success);
+  await logActivity({
+    kind: 'invite',
+    entity: 'Equipo',
+    detail: emailSent
+      ? `Invitación reenviada a ${email}`
       : `Invitación pendiente para ${email}`,
     actor,
   });
-  return { ok: true };
+  if (!emailSent) return { error: 'email' };
+  await adminQuery(
+    `UPDATE ${table('ADMIN_USERS')} SET STATUS = 'active', UPDATED_AT = CURRENT TIMESTAMP
+      WHERE ID = ? AND ACTIVE = 1`,
+    [key],
+  );
+  return { ok: true, emailSent: true };
 }
 
 async function revokeUser(id, actor) {
   const key = str(id, 64);
   if (!key) return false;
-  const rows = await query(
+  const rows = await adminQuery(
     `SELECT NAME, EMAIL, ACTIVE FROM ${table('ADMIN_USERS')} WHERE ID = ?`,
     [key],
   );
   // Sin fila o ya dado de baja: no hay nada que revocar y el panel debe saberlo.
   if (!rows.length) return false;
   if (Number(rows[0].ACTIVE) !== 1) return false;
-  await query(
+  await adminQuery(
     `UPDATE ${table('ADMIN_USERS')}
        SET ACTIVE = 0, DELETED_AT = CURRENT TIMESTAMP, UPDATED_AT = CURRENT TIMESTAMP
      WHERE ID = ? AND ACTIVE = 1`,
@@ -947,7 +1121,7 @@ async function revokeUser(id, actor) {
   );
   // El UPDATE no informa de filas afectadas: se confirma releyendo el estado real.
   if (!(await confirmSoftDeleted('ADMIN_USERS', key))) return false;
-  await query(
+  await adminQuery(
     `UPDATE ${table('ADMIN_SESSIONS')} SET ACTIVE = 0 WHERE USER_ID = ? AND ACTIVE = 1`,
     [key],
   );
@@ -964,7 +1138,7 @@ async function revokeUser(id, actor) {
 
 async function logActivity({ kind, entity, detail, actor }) {
   try {
-    await query(
+    await adminQuery(
       `INSERT INTO ${table('ADMIN_ACTIVITY')}
         (ID, KIND, ENTITY, DETAIL, USER_EMAIL, USER_NAME, ACTIVE)
        VALUES (?,?,?,?,?,?,1)`,
@@ -983,7 +1157,7 @@ async function logActivity({ kind, entity, detail, actor }) {
 }
 
 async function listActivity() {
-  const rows = await query(
+  const rows = await adminQuery(
     `SELECT ID, KIND, ENTITY, DETAIL, USER_EMAIL, USER_NAME, CREATED_AT
        FROM ${table('ADMIN_ACTIVITY')}
       WHERE ACTIVE = 1 ORDER BY CREATED_AT DESC
@@ -1002,7 +1176,7 @@ async function listActivity() {
 /* -------------------------------------------------------------- settings */
 
 async function getSettings() {
-  const rows = await query(
+  const rows = await adminQuery(
     `SELECT SETTING_KEY, SETTING_VALUE FROM ${table('ADMIN_SETTINGS')}`,
   );
   const stored = {};
@@ -1028,19 +1202,19 @@ async function saveSettings(settings, actor) {
     internal_note: str(settings.internalNote, 4000),
   };
   for (const [key, value] of Object.entries(entries)) {
-    const existing = await query(
+    const existing = await adminQuery(
       `SELECT SETTING_KEY FROM ${table('ADMIN_SETTINGS')} WHERE SETTING_KEY = ?`,
       [key],
     );
     if (existing.length) {
-      await query(
+      await adminQuery(
         `UPDATE ${table('ADMIN_SETTINGS')}
             SET SETTING_VALUE = ?, UPDATED_AT = CURRENT TIMESTAMP, UPDATED_BY = ?
           WHERE SETTING_KEY = ?`,
         [value, actor, key],
       );
     } else {
-      await query(
+      await adminQuery(
         `INSERT INTO ${table('ADMIN_SETTINGS')}
           (SETTING_KEY, SETTING_VALUE, UPDATED_BY) VALUES (?,?,?)`,
         [key, value, actor],
@@ -1060,7 +1234,7 @@ async function saveSettings(settings, actor) {
 
 async function recordAttempt(email, ip, success) {
   try {
-    await query(
+    await adminQuery(
       `INSERT INTO ${table('ADMIN_LOGIN_ATTEMPTS')} (ID, EMAIL, IP, SUCCESS)
        VALUES (?,?,?,?)`,
       [newId('login'), str(email, 160).toLowerCase(), str(ip, 64), success ? 1 : 0],
@@ -1071,7 +1245,7 @@ async function recordAttempt(email, ip, success) {
 }
 
 async function failedAttempts(email, ip) {
-  const rows = await query(
+  const rows = await adminQuery(
     `SELECT COUNT(*) AS N FROM ${table('ADMIN_LOGIN_ATTEMPTS')}
       WHERE (LOWER(EMAIL) = ? OR IP = ?) AND SUCCESS = 0
         AND CREATED_AT > CURRENT TIMESTAMP - ${ATTEMPT_WINDOW_MINUTES} MINUTES`,
@@ -1083,17 +1257,17 @@ async function failedAttempts(email, ip) {
 async function createSession(user, ip, userAgent) {
   const token = crypto.randomBytes(32).toString('hex');
   const stored = hashToken(token);
-  await query(
+  await adminQuery(
     `DELETE FROM ${table('ADMIN_SESSIONS')}
       WHERE EXPIRES_AT <= CURRENT TIMESTAMP OR ACTIVE = 0`,
   );
-  await query(
+  await adminQuery(
     `INSERT INTO ${table('ADMIN_SESSIONS')}
       (TOKEN, USER_ID, EMAIL, IP, USER_AGENT, ACTIVE, EXPIRES_AT)
      VALUES (?,?,?,?,?,1,CURRENT TIMESTAMP + ${SESSION_HOURS} HOURS)`,
     [stored, user.id, user.email, str(ip, 64), str(userAgent, 300)],
   );
-  await query(
+  await adminQuery(
     `UPDATE ${table('ADMIN_USERS')} SET LAST_ACCESS = CURRENT TIMESTAMP WHERE ID = ?`,
     [user.id],
   );
@@ -1102,7 +1276,7 @@ async function createSession(user, ip, userAgent) {
 
 async function getSession(token) {
   if (!token) return null;
-  const rows = await query(
+  const rows = await adminQuery(
     `SELECT S.USER_ID, S.EMAIL, S.EXPIRES_AT, U.NAME, U.ROLE
        FROM ${table('ADMIN_SESSIONS')} S
        JOIN ${table('ADMIN_USERS')} U ON U.ID = S.USER_ID
@@ -1122,7 +1296,7 @@ async function getSession(token) {
 
 async function destroySession(token) {
   if (!token) return;
-  await query(
+  await adminQuery(
     `UPDATE ${table('ADMIN_SESSIONS')}
        SET ACTIVE = 0, UPDATED_AT = CURRENT TIMESTAMP
      WHERE TOKEN = ? AND ACTIVE = 1`,
@@ -1131,11 +1305,11 @@ async function destroySession(token) {
 }
 
 async function listSessions(currentToken) {
-  await query(
+  await adminQuery(
     `DELETE FROM ${table('ADMIN_SESSIONS')}
       WHERE EXPIRES_AT <= CURRENT TIMESTAMP OR ACTIVE = 0`,
   );
-  const rows = await query(
+  const rows = await adminQuery(
     `SELECT S.TOKEN, S.EMAIL, S.IP, S.USER_AGENT, S.CREATED_AT, S.EXPIRES_AT,
             U.NAME, U.ROLE
        FROM ${table('ADMIN_SESSIONS')} S
@@ -1158,12 +1332,12 @@ async function listSessions(currentToken) {
 }
 
 async function revokeSession(tokenHash, actor) {
-  const rows = await query(
+  const rows = await adminQuery(
     `SELECT EMAIL FROM ${table('ADMIN_SESSIONS')} WHERE TOKEN = ? AND ACTIVE = 1`,
     [tokenHash],
   );
   if (!rows.length) return false;
-  await query(
+  await adminQuery(
     `UPDATE ${table('ADMIN_SESSIONS')}
         SET ACTIVE = 0, UPDATED_AT = CURRENT TIMESTAMP
       WHERE TOKEN = ? AND ACTIVE = 1`,
@@ -1180,7 +1354,7 @@ async function revokeSession(tokenHash, actor) {
 
 async function revokeOtherSessions(userId, currentToken, actor) {
   const currentHash = currentToken ? hashToken(currentToken) : '';
-  await query(
+  await adminQuery(
     `UPDATE ${table('ADMIN_SESSIONS')}
         SET ACTIVE = 0, UPDATED_AT = CURRENT TIMESTAMP
       WHERE ACTIVE = 1 AND USER_ID = ? AND TOKEN <> ?`,
@@ -1216,7 +1390,7 @@ async function resolveLoginUser(identifier) {
   if (!raw) return null;
   if (raw.includes('@')) return findUserByEmail(raw.toLowerCase());
   const wanted = fold(raw);
-  const rows = await query(
+  const rows = await adminQuery(
     `SELECT ID, EMAIL, NAME, ROLE, STATUS, PASSWORD_HASH, LAST_ACCESS, CREATED_AT
        FROM ${table('ADMIN_USERS')} WHERE ACTIVE = 1`,
   );
@@ -1246,7 +1420,7 @@ async function authenticate(identifier, password, ip, userAgent) {
     return { error: 'credentials' };
   }
   await recordAttempt(address, ip, true);
-  await query(
+  await adminQuery(
     `UPDATE ${table('ADMIN_USERS')}
        SET STATUS = 'active', LAST_ACCESS = CURRENT TIMESTAMP
      WHERE ID = ? AND ACTIVE = 1`,
@@ -1275,7 +1449,7 @@ async function authenticate(identifier, password, ip, userAgent) {
 }
 
 async function changePassword(userId, currentPassword, nextPassword) {
-  const rows = await query(
+  const rows = await adminQuery(
     `SELECT PASSWORD_HASH FROM ${table('ADMIN_USERS')} WHERE ID = ? AND ACTIVE = 1`,
     [userId],
   );
@@ -1287,7 +1461,7 @@ async function changePassword(userId, currentPassword, nextPassword) {
   if (!valid) return { error: 'current' };
   if (String(nextPassword || '').length < 10) return { error: 'weak' };
   const hash = await bcrypt.hash(String(nextPassword), BCRYPT_ROUNDS);
-  await query(
+  await adminQuery(
     `UPDATE ${table('ADMIN_USERS')}
        SET PASSWORD_HASH = ?, STATUS = 'active', UPDATED_AT = CURRENT TIMESTAMP
      WHERE ID = ?`,
@@ -1301,7 +1475,7 @@ async function changePassword(userId, currentPassword, nextPassword) {
 async function listPublicJobs() {
   const settings = await getSettings();
   if (!settings.offersPublic) return [];
-  const rows = await query(
+  const rows = await adminQuery(
     `SELECT ${JOB_COLUMNS} FROM ${table('ADMIN_JOB_OFFERS')}
       WHERE ACTIVE = 1 AND STATUS = 'published'
         AND (VALID_UNTIL IS NULL OR VALID_UNTIL >= CURRENT DATE)
@@ -1311,7 +1485,7 @@ async function listPublicJobs() {
 }
 
 async function getPublicJob(slug) {
-  const rows = await query(
+  const rows = await adminQuery(
     `SELECT ${JOB_COLUMNS} FROM ${table('ADMIN_JOB_OFFERS')}
       WHERE ACTIVE = 1 AND STATUS = 'published' AND SLUG = ?
         AND (VALID_UNTIL IS NULL OR VALID_UNTIL >= CURRENT DATE)`,
@@ -1321,7 +1495,7 @@ async function getPublicJob(slug) {
 }
 
 async function listPublicMagazines() {
-  const rows = await query(
+  const rows = await adminQuery(
     `SELECT ${MAGAZINE_COLUMNS} FROM ${table('ADMIN_MAGAZINES')}
       WHERE ACTIVE = 1 AND STATUS = 'published'
         AND (VALID_UNTIL IS NULL OR VALID_UNTIL >= CURRENT DATE)
@@ -1361,7 +1535,7 @@ async function ensureSeed(seedPassword) {
   const existing = await findUserByEmail('javier@mari-pepa.com');
   if (existing) return { created: false };
   const hash = await bcrypt.hash(seedPassword, BCRYPT_ROUNDS);
-  await query(
+  await adminQuery(
     `INSERT INTO ${table('ADMIN_USERS')}
       (ID, EMAIL, NAME, ROLE, PASSWORD_HASH, STATUS, ACTIVE)
      VALUES (?,?,?,?,?,'active',1)`,
@@ -1395,6 +1569,7 @@ module.exports = {
   listUsers,
   findUserByEmail,
   inviteUser,
+  resendInvite,
   revokeUser,
   listActivity,
   logActivity,

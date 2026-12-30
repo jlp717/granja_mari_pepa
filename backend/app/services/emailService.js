@@ -559,6 +559,44 @@ async function sendInternalNotification({ to, subject, text, replyTo }) {
     }
 }
 
+/**
+ * Invitación al panel de administración. Se envía una contraseña temporal
+ * nueva; el invitado puede cambiarla después desde Ajustes.
+ */
+async function sendTeamInviteEmail({ to, name, role, temporaryPassword }) {
+    const esc = (value) =>
+        String(value || '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;');
+    try {
+        const transport = initializeTransporter();
+        const info = await transport.sendMail({
+            from: `"Mari Pepa" <${FROM_EMAIL}>`,
+            to,
+            subject: 'Acceso al panel de administración — Maripepa',
+            html: renderBrandEmail({
+                kicker: 'Mari Pepa &middot; Administración',
+                title: 'Acceso al panel',
+                body: `
+                  <p style="margin:0 0 12px;">Hola${name ? ` ${esc(name)}` : ''},</p>
+                  <p style="margin:0 0 12px;">Se ha creado tu acceso al panel de administración de la web con el rol <strong>${esc(role === 'admin' ? 'Administrador' : 'Editor')}</strong>.</p>
+                  <p style="margin:0 0 12px;">Usuario: <strong>${esc(to)}</strong><br />Contraseña temporal: <strong>${esc(temporaryPassword)}</strong></p>
+                  <p style="margin:0 0 12px;">Entra en <a href="https://www.mari-pepa.com/admin" style="color:#cf3700;">www.mari-pepa.com/admin</a> desde la red de la empresa o la VPN. Al entrar, cambia la contraseña en Ajustes.</p>
+                  <p style="margin:0;">Si no esperabas este acceso, avisa a administración.</p>
+                `,
+                footerNote: 'Acceso restringido · red interna o VPN',
+            }),
+        });
+        logger.info('Invitación al panel enviada', { to, messageId: info && info.messageId });
+        return { success: true, messageId: (info && info.messageId) || null };
+    } catch (error) {
+        logger.error('Error enviando invitación al panel', { message: error.message });
+        return { success: false, message: error.message };
+    }
+}
+
 module.exports = {
     sendPasswordResetEmail,
     sendVerificationCodeEmail,
@@ -568,5 +606,6 @@ module.exports = {
     sendContactAcknowledgment,
     sendInvoiceEmail,
     sendInternalNotification,
+    sendTeamInviteEmail,
     verifyConnection
 };
