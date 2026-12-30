@@ -31,6 +31,8 @@ const TABLES = {
     ICON VARCHAR(24) NOT NULL DEFAULT 'warehouse',
     ACCENT VARCHAR(24) NOT NULL DEFAULT '#C24A1F',
     STATUS VARCHAR(16) NOT NULL DEFAULT 'draft',
+    PRIORITY SMALLINT NOT NULL DEFAULT 0,
+    VALID_UNTIL TIMESTAMP,
     ACTIVE SMALLINT NOT NULL DEFAULT 1,
     CREATED_AT TIMESTAMP NOT NULL DEFAULT CURRENT TIMESTAMP,
     UPDATED_AT TIMESTAMP NOT NULL DEFAULT CURRENT TIMESTAMP,
@@ -49,6 +51,8 @@ const TABLES = {
     PDF_DATA BLOB(50M),
     COVER_URL VARCHAR(500) NOT NULL DEFAULT '',
     STATUS VARCHAR(16) NOT NULL DEFAULT 'draft',
+    PRIORITY SMALLINT NOT NULL DEFAULT 0,
+    VALID_UNTIL TIMESTAMP,
     ACTIVE SMALLINT NOT NULL DEFAULT 1,
     CREATED_AT TIMESTAMP NOT NULL DEFAULT CURRENT TIMESTAMP,
     UPDATED_AT TIMESTAMP NOT NULL DEFAULT CURRENT TIMESTAMP,
@@ -149,6 +153,27 @@ async function main() {
         'ALTER TABLE JAVIER.ADMIN_MAGAZINES ADD COLUMN PDF_DATA BLOB(50M)',
       );
       console.log('MIGRATED ADMIN_MAGAZINES.PDF_DATA');
+    }
+
+    // Prioridad y vigencia (commit ad9705f): aditivas e idempotentes.
+    for (const tableName of ['ADMIN_JOB_OFFERS', 'ADMIN_MAGAZINES']) {
+      const columns = await connection.query(
+        "SELECT COLUMN_NAME FROM QSYS2.SYSCOLUMNS WHERE TABLE_SCHEMA='JAVIER' AND TABLE_NAME=?",
+        [tableName],
+      );
+      const haveColumns = new Set(columns.map((row) => String(row.COLUMN_NAME).trim()));
+      if (!haveColumns.has('PRIORITY')) {
+        await connection.query(
+          `ALTER TABLE JAVIER.${tableName} ADD COLUMN PRIORITY SMALLINT NOT NULL DEFAULT 0`,
+        );
+        console.log(`MIGRATED ${tableName}.PRIORITY`);
+      }
+      if (!haveColumns.has('VALID_UNTIL')) {
+        await connection.query(
+          `ALTER TABLE JAVIER.${tableName} ADD COLUMN VALID_UNTIL TIMESTAMP`,
+        );
+        console.log(`MIGRATED ${tableName}.VALID_UNTIL`);
+      }
     }
   } finally {
     await connection.close();
