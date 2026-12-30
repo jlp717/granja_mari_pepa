@@ -139,9 +139,16 @@ function parseValidUntil(value) {
   return date;
 }
 
+// DB2 for i rechaza `...T...Z` cuando se liga un TIMESTAMP como parametro.
+// Se formatea en hora local con el formato que acepta el motor.
+function db2Timestamp(date) {
+  const pad = (value) => String(value).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
 function validUntilParam(value) {
   const date = parseValidUntil(value);
-  return date ? date.toISOString() : null;
+  return date ? db2Timestamp(date) : null;
 }
 
 // La caducidad se calcula en la base de datos: VALID_UNTIL < CURRENT DATE.
